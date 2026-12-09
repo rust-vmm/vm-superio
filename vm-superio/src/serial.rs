@@ -25,6 +25,7 @@ use crate::Trigger;
 const DATA_OFFSET: u8 = 0;
 const IER_OFFSET: u8 = 1;
 const IIR_OFFSET: u8 = 2;
+const FCR_OFFSET: u8 = 2;
 const LCR_OFFSET: u8 = 3;
 const MCR_OFFSET: u8 = 4;
 const LSR_OFFSET: u8 = 5;
@@ -44,11 +45,19 @@ const IER_THR_EMPTY_BIT: u8 = 0b0000_0010;
 // The interrupts that are available on 16550 and older models.
 const IER_UART_VALID_BITS: u8 = 0b0000_1111;
 
-//FIFO enabled.
+// FIFOs enabled (FCR bit 0 set).
 const IIR_FIFO_BITS: u8 = 0b1100_0000;
 const IIR_NONE_BIT: u8 = 0b0000_0001;
 const IIR_THR_EMPTY_BIT: u8 = 0b0000_0010;
 const IIR_RDA_BIT: u8 = 0b0000_0100;
+// Character timeout: received data below the trigger level in the RX FIFO.
+const IIR_CHAR_TIMEOUT_BITS: u8 = 0b0000_1100;
+
+// Enables both FIFOs; the other FCR bits are programmed only while it is set.
+const FCR_FIFO_ENABLE_BIT: u8 = 0b0000_0001;
+const FCR_RX_RESET_BIT: u8 = 0b0000_0010;
+// The FCR bits that stick: FIFO enable, DMA mode select, RX trigger level.
+const FCR_STICKY_BITS: u8 = 0b1100_1001;
 
 const LCR_DLAB_BIT: u8 = 0b1000_0000;
 
@@ -101,6 +110,8 @@ const DEFAULT_LINE_CONTROL: u8 = 0b0000_0011;
 const DEFAULT_MODEM_CONTROL: u8 = MCR_OUT2_BIT;
 const DEFAULT_MODEM_STATUS: u8 = MSR_DSR_BIT | MSR_CTS_BIT | MSR_DCD_BIT;
 const DEFAULT_SCRATCH: u8 = 0x00;
+// The FIFOs are disabled at reset.
+const DEFAULT_FIFO_CONTROL: u8 = 0x00;
 
 /// Defines a series of callbacks that are invoked in response to the occurrence of specific
 /// events as part of the serial emulation logic (for example, when the driver reads data). The
@@ -176,6 +187,9 @@ pub struct SerialState {
     pub modem_status: u8,
     /// Scratch Register
     pub scratch: u8,
+    /// FIFO Control Register (the bits that stick: FIFO enable, DMA mode
+    /// select and RX trigger level)
+    pub fifo_control: u8,
     /// Transmitter Holding Buffer/Receiver Buffer
     pub in_buffer: Vec<u8>,
 }
@@ -192,6 +206,7 @@ impl Default for SerialState {
             modem_control: DEFAULT_MODEM_CONTROL,
             modem_status: DEFAULT_MODEM_STATUS,
             scratch: DEFAULT_SCRATCH,
+            fifo_control: DEFAULT_FIFO_CONTROL,
             in_buffer: Vec::new(),
         }
     }
@@ -269,10 +284,16 @@ pub struct Serial<T: Trigger, EV: SerialEvents, W: Write> {
     modem_control: u8,
     modem_status: u8,
     scratch: u8,
+    fifo_control: u8,
     // This is the buffer that is used for achieving the Receiver register
-    // functionality in FIFO mode. Reading from RBR will return the oldest
-    // unread byte from the RX FIFO.
+    // functionality: the RX FIFO in FIFO mode, the receiver buffer register
+    // (at most one byte) otherwise. Reading from RBR will return the oldest
+    // unread byte.
     in_buffer: VecDeque<u8>,
+    // What reading RBR returns with the FIFOs disabled and no byte waiting:
+    // the register keeps the last byte received. It is not part of the
+    // saved state.
+    last_received: u8,
 
     // Used for notifying the driver about some in/out events.
     interrupt_evt: T,
@@ -349,7 +370,7 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
         serial_evts: EV,
         out: W,
     ) -> Result<Self, Error<T::E>> {
-        if state.in_buffer.len() > FIFO_SIZE {
+        if state.in_buffer.len() > rx_capacity(state.fifo_control) {
             return Err(Error::FullFifo);
         }
 
@@ -363,7 +384,9 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             modem_control: state.modem_control,
             modem_status: state.modem_status,
             scratch: state.scratch,
+            fifo_control: state.fifo_control,
             in_buffer: VecDeque::from(state.in_buffer.clone()),
+            last_received: 0,
             interrupt_evt: trigger,
             events: serial_evts,
             out,
@@ -411,6 +434,7 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             modem_control: self.modem_control,
             modem_status: self.modem_status,
             scratch: self.scratch,
+            fifo_control: self.fifo_control,
             in_buffer: Vec::from(self.in_buffer.clone()),
         }
     }
@@ -518,6 +542,51 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
         (self.interrupt_identification & IIR_THR_EMPTY_BIT) != 0
     }
 
+    fn is_fifo_enabled(&self) -> bool {
+        (self.fifo_control & FCR_FIFO_ENABLE_BIT) != 0
+    }
+
+    /// The number of bytes in the RX FIFO at which it raises the received
+    /// data available interrupt.
+    fn rx_trigger_level(&self) -> usize {
+        [1, 4, 8, 14][usize::from(self.fifo_control >> 6)]
+    }
+
+    /// Empties the receiver.
+    fn clear_rx(&mut self) {
+        let had_data = !self.in_buffer.is_empty();
+        self.in_buffer.clear();
+        self.clear_lsr_rda_bit();
+        self.del_interrupt(IIR_RDA_BIT);
+        if had_data {
+            self.events.in_buffer_empty();
+        }
+    }
+
+    /// Handles a write to FCR.
+    fn write_fcr(&mut self, value: u8) -> Result<(), T::E> {
+        let enable_changed = ((value ^ self.fifo_control) & FCR_FIFO_ENABLE_BIT) != 0;
+        if (value & FCR_FIFO_ENABLE_BIT) == 0 {
+            // The other bits are programmed only while FCR bit 0 is set.
+            self.fifo_control = 0;
+        } else {
+            self.fifo_control = value & FCR_STICKY_BITS;
+        }
+        // Turning the FIFOs on or off clears them; so does FCR bit 1 for the
+        // RX FIFO. The transmitter sends a byte as soon as it is written, so
+        // there is nothing to clear in the TX FIFO.
+        if enable_changed || (self.is_fifo_enabled() && (value & FCR_RX_RESET_BIT) != 0) {
+            self.clear_rx();
+        }
+        // "The first transmitter interrupt after changing FCR0 will be
+        // immediate, if it is enabled."
+        if enable_changed {
+            self.del_interrupt(IIR_THR_EMPTY_BIT);
+            self.thr_empty_interrupt()?;
+        }
+        Ok(())
+    }
+
     fn is_in_loop_mode(&self) -> bool {
         (self.modem_control & MCR_LOOP_BIT) != 0
     }
@@ -570,8 +639,26 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
         Ok(())
     }
 
-    fn reset_iir(&mut self) {
-        self.interrupt_identification = DEFAULT_INTERRUPT_IDENTIFICATION
+    /// The IIR interrupt ID (bits 3:0) of the highest priority interrupt
+    /// pending, as in the PC16550D datasheet, Table 5.
+    fn interrupt_id(&self) -> u8 {
+        if self.is_rda_interrupt_enabled() && self.is_rda_interrupt_set() {
+            // Data below the trigger level raises the character timeout
+            // interrupt once no byte has entered or left the RX FIFO for four
+            // character times. Bytes reach the RX FIFO here in batches
+            // (`enqueue_raw_bytes`) without a baud-rate clock, so those
+            // character times are taken to have passed by the time the driver
+            // reads IIR.
+            if self.is_fifo_enabled() && self.in_buffer.len() < self.rx_trigger_level() {
+                IIR_CHAR_TIMEOUT_BITS
+            } else {
+                IIR_RDA_BIT
+            }
+        } else if self.is_thr_interrupt_enabled() && self.is_thr_interrupt_set() {
+            IIR_THR_EMPTY_BIT
+        } else {
+            IIR_NONE_BIT
+        }
     }
 
     /// Handles a write request from the driver at `offset` offset from the
@@ -598,7 +685,7 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
                     // transmitted bytes and letting the driver know there is some
                     // pending data to be read, by setting RDA bit and its
                     // corresponding interrupt.
-                    if self.in_buffer.len() < FIFO_SIZE {
+                    if self.in_buffer.len() < rx_capacity(self.fifo_control) {
                         self.in_buffer.push_back(value);
                         self.set_lsr_rda_bit();
                         self.received_data_interrupt().map_err(Error::Trigger)?;
@@ -613,8 +700,12 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
                         .inspect_err(|_| {
                             self.events.tx_lost_byte();
                         });
-                    // Because we cannot block the driver, the THRE interrupt is sent
-                    // irrespective of whether we are able to write the byte or not
+                    // Writing THR clears the THRE interrupt; the byte leaves at
+                    // once, so the register is empty again and the interrupt is
+                    // raised anew. Because we cannot block the driver, the THRE
+                    // interrupt is sent irrespective of whether we are able to
+                    // write the byte or not.
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
                     self.thr_empty_interrupt().map_err(Error::Trigger)?;
                     return res;
                 }
@@ -622,6 +713,14 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             // We want to enable only the interrupts that are available for 16550A (and below).
             IER_OFFSET => {
                 self.interrupt_enable = value & IER_UART_VALID_BITS;
+                // A disabled interrupt is not pending, so that enabling it again
+                // raises it if its condition still holds.
+                if !self.is_rda_interrupt_enabled() {
+                    self.del_interrupt(IIR_RDA_BIT);
+                }
+                if !self.is_thr_interrupt_enabled() {
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
+                }
                 // On a real UART the interrupt output is a level signal derived from
                 // the interrupt conditions that are both pending and enabled, so
                 // (re-)enabling an interrupt whose condition is already pending
@@ -638,7 +737,8 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             LCR_OFFSET => self.line_control = value,
             MCR_OFFSET => self.modem_control = value,
             SCR_OFFSET => self.scratch = value,
-            // We are not interested in writing to other offsets (such as FCR offset).
+            FCR_OFFSET => self.write_fcr(value).map_err(Error::Trigger)?,
+            // The other registers (LSR, MSR) are read-only.
             _ => {}
         }
         Ok(())
@@ -664,11 +764,19 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             DATA_OFFSET => {
                 // Here we emulate the reset method for when RDA interrupt
                 // was raised (i.e. read the receive buffer and clear the
-                // interrupt identification register and RDA bit when no
-                // more data is available).
-                self.del_interrupt(IIR_RDA_BIT);
-                let byte = self.in_buffer.pop_front().unwrap_or_default();
+                // RDA interrupt and the LSR data ready bit when no more data
+                // is available).
+                let byte = match self.in_buffer.pop_front() {
+                    Some(byte) => {
+                        self.last_received = byte;
+                        byte
+                    }
+                    // Without the FIFOs RBR keeps the last byte received.
+                    None if !self.is_fifo_enabled() => self.last_received,
+                    None => 0,
+                };
                 if self.in_buffer.is_empty() {
+                    self.del_interrupt(IIR_RDA_BIT);
                     self.clear_lsr_rda_bit();
                     self.events.in_buffer_empty();
                 }
@@ -677,11 +785,23 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             }
             IER_OFFSET => self.interrupt_enable,
             IIR_OFFSET => {
-                // We're enabling FIFO capability by setting the serial port to 16550A:
+                // IIR identifies only the highest priority interrupt pending
+                // (received data available, then transmitter holding register
+                // empty), and reading it clears only the latter, when it is the
+                // one identified. Received data available stays pending until
+                // the driver has read the data.
+                let id = self.interrupt_id();
+                if id == IIR_THR_EMPTY_BIT {
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
+                }
+                // Bits 6 and 7 are set while the FIFOs are enabled, which makes
+                // the port a 16550A for drivers:
                 // https://elixir.bootlin.com/linux/latest/source/drivers/tty/serial/8250/8250_port.c#L1299.
-                let iir = self.interrupt_identification | IIR_FIFO_BITS;
-                self.reset_iir();
-                iir
+                if self.is_fifo_enabled() {
+                    id | IIR_FIFO_BITS
+                } else {
+                    id
+                }
             }
             LCR_OFFSET => self.line_control,
             MCR_OFFSET => self.modem_control,
@@ -716,7 +836,9 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
         }
     }
 
-    /// Returns how much space is still available in the FIFO.
+    /// Returns how much space is still available in the receiver: the RX
+    /// FIFO in FIFO mode (FCR bit 0 set), the receiver buffer register (one
+    /// byte) otherwise.
     ///
     /// # Example
     ///
@@ -724,7 +846,7 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
     /// [`Example` section from `Serial`](struct.Serial.html#example).
     #[inline]
     pub fn fifo_capacity(&self) -> usize {
-        FIFO_SIZE - self.in_buffer.len()
+        rx_capacity(self.fifo_control) - self.in_buffer.len()
     }
 
     /// Helps in sending more bytes to the guest in one shot, by storing
@@ -764,6 +886,16 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             self.received_data_interrupt().map_err(Error::Trigger)?;
         }
         Ok(write_count)
+    }
+}
+
+/// How many received bytes the receiver holds with FCR `fifo_control`: the
+/// RX FIFO in FIFO mode, the receiver buffer register otherwise.
+fn rx_capacity(fifo_control: u8) -> usize {
+    if (fifo_control & FCR_FIFO_ENABLE_BIT) != 0 {
+        FIFO_SIZE
+    } else {
+        1
     }
 }
 
@@ -841,6 +973,8 @@ mod tests {
     fn test_serial_raw_input() {
         let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
 
@@ -871,13 +1005,13 @@ mod tests {
             // just one byte left in the receive buffer.
             assert_ne!(lsr & LSR_DATA_READY_BIT, 0);
             assert_eq!(serial.read(DATA_OFFSET), c);
-            // The Received Data Available interrupt bit should be
-            // cleared after reading the first pending byte.
-            assert_eq!(
-                serial.interrupt_identification,
-                DEFAULT_INTERRUPT_IDENTIFICATION
-            );
         });
+        // The Received Data Available interrupt is cleared once the last
+        // pending byte has been read.
+        assert_eq!(
+            serial.interrupt_identification,
+            DEFAULT_INTERRUPT_IDENTIFICATION
+        );
 
         lsr = serial.read(LSR_OFFSET);
         assert_eq!(lsr & LSR_DATA_READY_BIT, 0);
@@ -887,6 +1021,8 @@ mod tests {
     fn test_rda_interrupt_reasserted_on_ier_write() {
         let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
 
@@ -916,12 +1052,15 @@ mod tests {
         assert_eq!(iir & IIR_NONE_BIT, 0);
         assert_ne!(iir & IIR_RDA_BIT, 0);
 
-        // Once the interrupt has been identified, writing IER again with the
-        // FIFO still non-empty must not raise a second one (the RDA bit is
-        // only cleared by reading the data register).
+        // Identifying the interrupt does not clear it, so writing IER again
+        // with the FIFO still non-empty does not raise a second one (the RDA
+        // bit is only cleared by reading the data).
         serial.write(IER_OFFSET, saved_ier).unwrap();
-        assert_eq!(intr_evt.read().unwrap(), 1);
-        serial.read(IIR_OFFSET);
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(serial.read(IIR_OFFSET) & 0x0f, IIR_RDA_BIT);
         RAW_INPUT_BUF.iter().for_each(|&c| {
             assert_eq!(serial.read(DATA_OFFSET), c);
         });
@@ -934,6 +1073,188 @@ mod tests {
             serial.interrupt_identification,
             DEFAULT_INTERRUPT_IDENTIFICATION
         );
+    }
+
+    #[test]
+    fn test_iir_identifies_highest_priority_interrupt() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
+
+        // THRE and RDA both pending: IIR identifies RDA, which has the higher
+        // priority (PC16550D datasheet, Table 5), not the OR of both IDs
+        // (0x06 would be a receiver line status interrupt).
+        serial
+            .write(IER_OFFSET, IER_RDA_BIT | IER_THR_EMPTY_BIT)
+            .unwrap();
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        // Reading IIR while it identifies RDA does not clear THRE either.
+        RAW_INPUT_BUF.iter().for_each(|&c| {
+            assert_eq!(serial.read(DATA_OFFSET), c);
+        });
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_THR_EMPTY_BIT);
+        // Reading IIR while it identifies THRE clears it.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+    }
+
+    #[test]
+    fn test_rda_interrupt_pending_until_data_read() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
+
+        serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+        // Reading IIR does not clear RDA: only reading the data does.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        // Data is left after one byte is read, so RDA stays pending.
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[0]);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[1]);
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[2]);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+        // No further interrupt was raised while the data was pending.
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn test_fcr_fifo_enable() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        // The FIFOs are disabled at reset: IIR bits 6 and 7 are clear and the
+        // receiver holds one byte.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_NONE_BIT);
+        assert_eq!(serial.fifo_capacity(), 1);
+        // Without FCR bit 0 the other bits are not programmed.
+        serial.write(FCR_OFFSET, 0xc0).unwrap();
+        assert_eq!(serial.state().fifo_control, 0);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_NONE_BIT);
+
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+        assert_eq!(serial.fifo_capacity(), FIFO_SIZE);
+
+        // Turning the FIFOs off clears them.
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        serial.write(FCR_OFFSET, 0).unwrap();
+        assert_eq!(serial.read(LSR_OFFSET) & LSR_DATA_READY_BIT, 0);
+        assert_eq!(serial.fifo_capacity(), 1);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_NONE_BIT);
+    }
+
+    #[test]
+    fn test_fcr_enable_change_raises_thre() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        serial.write(IER_OFFSET, IER_THR_EMPTY_BIT).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_THR_EMPTY_BIT);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_NONE_BIT);
+        // "The first transmitter interrupt after changing FCR0 will be
+        // immediate, if it is enabled."
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_THR_EMPTY_BIT);
+        // Writing FCR without changing bit 0 does not.
+        serial
+            .write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT | 0x04)
+            .unwrap();
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+    }
+
+    #[test]
+    fn test_fcr_rx_reset() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
+        serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+
+        // FCR bit 1 clears the RX FIFO, which ends data ready and the
+        // interrupt.
+        serial
+            .write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT | FCR_RX_RESET_BIT)
+            .unwrap();
+        assert_eq!(serial.read(LSR_OFFSET) & LSR_DATA_READY_BIT, 0);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+        assert_eq!(serial.fifo_capacity(), FIFO_SIZE);
+        // The bit does not stick.
+        assert_eq!(serial.state().fifo_control, FCR_FIFO_ENABLE_BIT);
+
+        // Data arriving afterwards raises the interrupt again.
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_fcr_trigger_level_and_char_timeout() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        // FIFOs on, trigger level 4.
+        serial
+            .write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT | 0x40)
+            .unwrap();
+        serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
+        serial.enqueue_raw_bytes(b"hello, world!\n").unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+
+        // Received data available while the FIFO holds at least 4 bytes.
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+            for _ in 0..4 {
+                received.push(serial.read(DATA_OFFSET));
+            }
+        }
+        // Then the character timeout for the remaining 2.
+        assert_eq!(
+            serial.read(IIR_OFFSET),
+            IIR_FIFO_BITS | IIR_CHAR_TIMEOUT_BITS
+        );
+        while serial.read(LSR_OFFSET) & LSR_DATA_READY_BIT != 0 {
+            received.push(serial.read(DATA_OFFSET));
+        }
+        assert_eq!(received, b"hello, world!\n");
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+        // The interrupt was raised once.
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn test_fifo_disabled_holds_one_byte() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
+        assert_eq!(serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap(), 1);
+        assert!(matches!(
+            serial.enqueue_raw_bytes(&RAW_INPUT_BUF[1..]),
+            Err(Error::FullFifo)
+        ));
+        // Received data available, never a character timeout, without FIFOs.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_RDA_BIT);
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[0]);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_NONE_BIT);
+        assert_eq!(serial.fifo_capacity(), 1);
+        // RBR keeps the last byte received.
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[0]);
     }
 
     #[test]
@@ -964,6 +1285,8 @@ mod tests {
     fn test_serial_thr() {
         let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         serial.write(IER_OFFSET, IER_THR_EMPTY_BIT).unwrap();
         assert_eq!(
@@ -972,8 +1295,9 @@ mod tests {
         );
         serial.write(DATA_OFFSET, b'a').unwrap();
 
-        // Verify the serial raised an interrupt.
-        assert_eq!(intr_evt.read().unwrap(), 1);
+        // Verify the serial raised an interrupt when THRE was enabled, and
+        // again when the written byte left the holding register.
+        assert_eq!(intr_evt.read().unwrap(), 2);
 
         let ier = serial.read(IER_OFFSET);
         assert_eq!(ier & IER_UART_VALID_BITS, IER_THR_EMPTY_BIT);
@@ -994,6 +1318,8 @@ mod tests {
     fn test_serial_loop_mode() {
         let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         serial.write(MCR_OFFSET, MCR_LOOP_BIT).unwrap();
         serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
@@ -1111,6 +1437,8 @@ mod tests {
     fn test_fifo_max_size() {
         let event_fd = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let mut serial = Serial::new(event_fd, sink());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         // Test case: trying to write too many bytes in an empty fifo will just write
         // `FIFO_SIZE`. Any other subsequent writes, will return a `FullFifo` error.
@@ -1148,6 +1476,8 @@ mod tests {
         let events_ = Arc::new(ExampleSerialEvents::new());
         let mut oneslot_buf = [0u8; 1];
         let mut serial = Serial::with_events(intr_evt, events_, oneslot_buf.as_mut());
+        // Enable the FIFOs, as a driver for a 16550A does.
+        serial.write(FCR_OFFSET, FCR_FIFO_ENABLE_BIT).unwrap();
 
         // This should be an error because buffer_ready_event has not been
         // triggered yet so no one should have written to that fd yet.
@@ -1251,7 +1581,7 @@ mod tests {
 
         serial.write(IER_OFFSET, IER_THR_EMPTY_BIT).unwrap();
         serial.write(DATA_OFFSET, b'a').unwrap();
-        assert_eq!(intr_evt.read().unwrap(), 1);
+        assert_eq!(intr_evt.read().unwrap(), 2);
 
         let state = serial.state();
         let mut serial_after_restore =

@@ -32,8 +32,17 @@ pub struct SerialStateSer {
     pub modem_status: u8,
     /// Scratch Register
     pub scratch: u8,
+    /// FIFO Control Register. States saved before it was emulated had the
+    /// FIFOs always enabled.
+    #[serde(default = "fifo_control_before_emulated")]
+    pub fifo_control: u8,
     /// Transmitter Holding Buffer/Receiver Buffer
     pub in_buffer: Vec<u8>,
+}
+
+/// FCR for a state saved before FCR was emulated: FIFOs enabled.
+fn fifo_control_before_emulated() -> u8 {
+    0x01
 }
 
 // The following `From` implementations can be used to convert from an `SerialStateSer` to the
@@ -50,6 +59,7 @@ impl From<&SerialStateSer> for SerialState {
             modem_control: state.modem_control,
             modem_status: state.modem_status,
             scratch: state.scratch,
+            fifo_control: state.fifo_control,
             in_buffer: state.in_buffer.clone(),
         }
     }
@@ -67,6 +77,7 @@ impl From<&SerialState> for SerialStateSer {
             modem_control: state.modem_control,
             modem_status: state.modem_status,
             scratch: state.scratch,
+            fifo_control: state.fifo_control,
             in_buffer: state.in_buffer.clone(),
         }
     }
@@ -138,6 +149,8 @@ mod tests {
     fn test_state_ser() {
         let intr_evt = EventFdTrigger::new(libc::EFD_NONBLOCK);
         let mut serial = Serial::new(intr_evt.try_clone(), sink());
+        // Enable the FIFOs (FCR bit 0), as a driver for a 16550A does.
+        serial.write(2, 0x01).unwrap();
 
         serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
 

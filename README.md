@@ -41,10 +41,13 @@ The following UART registers are emulated via the
 [`Serial` structure](./vm-superio/src/serial.rs): DLL, IER, DLH, IIR, LCR,
 LSR, MCR, MSR and SR (a brief, but nice presentation about these,
 [here](https://www.lammertbies.nl/comm/info/serial-uart#regs)).
-The Fifo Control Register (FCR) is not emulated; there is no support yet for
-directly controlling the FIFOs (which, in this implementation, are always
-enabled). The serial console implements only the RX FIFO (and its
-corresponding RBR register). The RX buffer helps in testing the UART when
+The Fifo Control Register (FCR) enables the FIFOs (they are disabled at
+reset, as on a 16550), clears the RX FIFO, and sets its trigger level. The
+serial console implements only the RX FIFO (and its corresponding RBR
+register); with the FIFOs disabled the receiver holds one byte. As bytes reach
+the RX FIFO without a baud-rate clock, the four character times after which
+data below the trigger level raises the character timeout interrupt are taken
+to have passed by the time the driver reads IIR. The RX buffer helps in testing the UART when
 running in loopback mode and for sending more bytes to the guest in one shot.
 The TX FIFO is trivially implemented by immediately writing a byte coming from
 the driver to an `io::Write` object (`out`), which can be, for example,
