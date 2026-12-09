@@ -570,8 +570,16 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
         Ok(())
     }
 
-    fn reset_iir(&mut self) {
-        self.interrupt_identification = DEFAULT_INTERRUPT_IDENTIFICATION
+    /// The IIR interrupt ID (bits 3:0) of the highest priority interrupt
+    /// pending, as in the PC16550D datasheet, Table 5.
+    fn interrupt_id(&self) -> u8 {
+        if self.is_rda_interrupt_enabled() && self.is_rda_interrupt_set() {
+            IIR_RDA_BIT
+        } else if self.is_thr_interrupt_enabled() && self.is_thr_interrupt_set() {
+            IIR_THR_EMPTY_BIT
+        } else {
+            IIR_NONE_BIT
+        }
     }
 
     /// Handles a write request from the driver at `offset` offset from the
@@ -613,8 +621,12 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
                         .inspect_err(|_| {
                             self.events.tx_lost_byte();
                         });
-                    // Because we cannot block the driver, the THRE interrupt is sent
-                    // irrespective of whether we are able to write the byte or not
+                    // Writing THR clears the THRE interrupt; the byte leaves at
+                    // once, so the register is empty again and the interrupt is
+                    // raised anew. Because we cannot block the driver, the THRE
+                    // interrupt is sent irrespective of whether we are able to
+                    // write the byte or not.
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
                     self.thr_empty_interrupt().map_err(Error::Trigger)?;
                     return res;
                 }
@@ -622,6 +634,14 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             // We want to enable only the interrupts that are available for 16550A (and below).
             IER_OFFSET => {
                 self.interrupt_enable = value & IER_UART_VALID_BITS;
+                // A disabled interrupt is not pending, so that enabling it again
+                // raises it if its condition still holds.
+                if !self.is_rda_interrupt_enabled() {
+                    self.del_interrupt(IIR_RDA_BIT);
+                }
+                if !self.is_thr_interrupt_enabled() {
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
+                }
                 // On a real UART the interrupt output is a level signal derived from
                 // the interrupt conditions that are both pending and enabled, so
                 // (re-)enabling an interrupt whose condition is already pending
@@ -664,11 +684,11 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             DATA_OFFSET => {
                 // Here we emulate the reset method for when RDA interrupt
                 // was raised (i.e. read the receive buffer and clear the
-                // interrupt identification register and RDA bit when no
-                // more data is available).
-                self.del_interrupt(IIR_RDA_BIT);
+                // RDA interrupt and the LSR data ready bit when no more data
+                // is available).
                 let byte = self.in_buffer.pop_front().unwrap_or_default();
                 if self.in_buffer.is_empty() {
+                    self.del_interrupt(IIR_RDA_BIT);
                     self.clear_lsr_rda_bit();
                     self.events.in_buffer_empty();
                 }
@@ -677,11 +697,18 @@ impl<T: Trigger, EV: SerialEvents, W: Write> Serial<T, EV, W> {
             }
             IER_OFFSET => self.interrupt_enable,
             IIR_OFFSET => {
+                // IIR identifies only the highest priority interrupt pending
+                // (received data available, then transmitter holding register
+                // empty), and reading it clears only the latter, when it is the
+                // one identified. Received data available stays pending until
+                // the driver has read the data.
+                let id = self.interrupt_id();
+                if id == IIR_THR_EMPTY_BIT {
+                    self.del_interrupt(IIR_THR_EMPTY_BIT);
+                }
                 // We're enabling FIFO capability by setting the serial port to 16550A:
                 // https://elixir.bootlin.com/linux/latest/source/drivers/tty/serial/8250/8250_port.c#L1299.
-                let iir = self.interrupt_identification | IIR_FIFO_BITS;
-                self.reset_iir();
-                iir
+                id | IIR_FIFO_BITS
             }
             LCR_OFFSET => self.line_control,
             MCR_OFFSET => self.modem_control,
@@ -871,13 +898,13 @@ mod tests {
             // just one byte left in the receive buffer.
             assert_ne!(lsr & LSR_DATA_READY_BIT, 0);
             assert_eq!(serial.read(DATA_OFFSET), c);
-            // The Received Data Available interrupt bit should be
-            // cleared after reading the first pending byte.
-            assert_eq!(
-                serial.interrupt_identification,
-                DEFAULT_INTERRUPT_IDENTIFICATION
-            );
         });
+        // The Received Data Available interrupt is cleared once the last
+        // pending byte has been read.
+        assert_eq!(
+            serial.interrupt_identification,
+            DEFAULT_INTERRUPT_IDENTIFICATION
+        );
 
         lsr = serial.read(LSR_OFFSET);
         assert_eq!(lsr & LSR_DATA_READY_BIT, 0);
@@ -916,12 +943,15 @@ mod tests {
         assert_eq!(iir & IIR_NONE_BIT, 0);
         assert_ne!(iir & IIR_RDA_BIT, 0);
 
-        // Once the interrupt has been identified, writing IER again with the
-        // FIFO still non-empty must not raise a second one (the RDA bit is
-        // only cleared by reading the data register).
+        // Identifying the interrupt does not clear it, so writing IER again
+        // with the FIFO still non-empty does not raise a second one (the RDA
+        // bit is only cleared by reading the data).
         serial.write(IER_OFFSET, saved_ier).unwrap();
-        assert_eq!(intr_evt.read().unwrap(), 1);
-        serial.read(IIR_OFFSET);
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(serial.read(IIR_OFFSET) & 0x0f, IIR_RDA_BIT);
         RAW_INPUT_BUF.iter().for_each(|&c| {
             assert_eq!(serial.read(DATA_OFFSET), c);
         });
@@ -933,6 +963,50 @@ mod tests {
         assert_eq!(
             serial.interrupt_identification,
             DEFAULT_INTERRUPT_IDENTIFICATION
+        );
+    }
+
+    #[test]
+    fn test_iir_identifies_highest_priority_interrupt() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        // THRE and RDA both pending: IIR identifies RDA, which has the higher
+        // priority (PC16550D datasheet, Table 5), not the OR of both IDs
+        // (0x06 would be a receiver line status interrupt).
+        serial.write(IER_OFFSET, IER_RDA_BIT | IER_THR_EMPTY_BIT).unwrap();
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        // Reading IIR while it identifies RDA does not clear THRE either.
+        RAW_INPUT_BUF.iter().for_each(|&c| {
+            assert_eq!(serial.read(DATA_OFFSET), c);
+        });
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_THR_EMPTY_BIT);
+        // Reading IIR while it identifies THRE clears it.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+    }
+
+    #[test]
+    fn test_rda_interrupt_pending_until_data_read() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new(intr_evt.try_clone().unwrap(), sink());
+
+        serial.write(IER_OFFSET, IER_RDA_BIT).unwrap();
+        serial.enqueue_raw_bytes(&RAW_INPUT_BUF).unwrap();
+        assert_eq!(intr_evt.read().unwrap(), 1);
+        // Reading IIR does not clear RDA: only reading the data does.
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        // Data is left after one byte is read, so RDA stays pending.
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[0]);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_RDA_BIT);
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[1]);
+        assert_eq!(serial.read(DATA_OFFSET), RAW_INPUT_BUF[2]);
+        assert_eq!(serial.read(IIR_OFFSET), IIR_FIFO_BITS | IIR_NONE_BIT);
+        // No further interrupt was raised while the data was pending.
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
     }
 
@@ -972,8 +1046,9 @@ mod tests {
         );
         serial.write(DATA_OFFSET, b'a').unwrap();
 
-        // Verify the serial raised an interrupt.
-        assert_eq!(intr_evt.read().unwrap(), 1);
+        // Verify the serial raised an interrupt when THRE was enabled, and
+        // again when the written byte left the holding register.
+        assert_eq!(intr_evt.read().unwrap(), 2);
 
         let ier = serial.read(IER_OFFSET);
         assert_eq!(ier & IER_UART_VALID_BITS, IER_THR_EMPTY_BIT);
@@ -1251,7 +1326,7 @@ mod tests {
 
         serial.write(IER_OFFSET, IER_THR_EMPTY_BIT).unwrap();
         serial.write(DATA_OFFSET, b'a').unwrap();
-        assert_eq!(intr_evt.read().unwrap(), 1);
+        assert_eq!(intr_evt.read().unwrap(), 2);
 
         let state = serial.state();
         let mut serial_after_restore =
