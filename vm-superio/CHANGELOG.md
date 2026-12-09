@@ -2,6 +2,18 @@
 
 ## Upcoming Release
 
+### Fixed
+
+- IIR now identifies only the highest priority pending interrupt, as the
+  16550 does. Previously, with both received data available and transmitter
+  holding register empty pending, IIR read 0x06 (the ID of a receiver line
+  status interrupt).
+- Reading IIR no longer clears the received data available interrupt; it
+  stays pending until the driver has read all received data. Reading IIR
+  clears only the transmitter holding register empty interrupt, and only
+  when IIR identifies it. Writing THR also clears that interrupt before it
+  is raised again for the next byte.
+
 ## v0.8.2
 
 ### Fixed
