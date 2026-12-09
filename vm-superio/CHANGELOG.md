@@ -2,6 +2,18 @@
 
 ## Upcoming Release
 
+### Added
+
+- Emulate the FIFO Control Register: FCR bit 0 enables the FIFOs, which are
+  disabled at reset as on a 16550 (IIR bits 6 and 7 are set only while they
+  are enabled, and the receiver holds a single byte while they are not);
+  FCR bit 1 clears the RX FIFO; bits 6 and 7 set its trigger level, below
+  which received data raises the character timeout interrupt (IIR 0x0c)
+  instead of received data available. `SerialState` has a new
+  `fifo_control` field.
+- With the FIFOs disabled, reading RBR with no byte waiting returns the last
+  byte received, as the receiver buffer register keeps it.
+
 ### Fixed
 
 - IIR now identifies only the highest priority pending interrupt, as the
